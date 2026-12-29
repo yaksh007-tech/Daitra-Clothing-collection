@@ -4,15 +4,25 @@
  * Supports sending notifications to both the boutique owner (new order captured) and the customer (order confirmation).
  */
 
+const escapeHtml = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export default async function handler(req, res) {
-  // Enable CORS
-  res.setHeader('Access-Control-Allow-Credentials', true);
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  const ALLOWED_ORIGINS = new Set([
+    'https://daitra-clothing-collection.onrender.com',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    ...(process.env.ALLOWED_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean)
+  ]);
+  const requestOrigin = req.headers.origin;
+  if (requestOrigin && ALLOWED_ORIGINS.has(requestOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') {
     res.status(200).end();
@@ -42,6 +52,37 @@ export default async function handler(req, res) {
     if (!order || !order.orderId || !order.customerInfo || !order.items || !order.totals) {
       return res.status(400).json({ error: 'Invalid or incomplete order data.' });
     }
+    // Guest checkout uses this endpoint, so it must not be an arbitrary relay:
+    // only the app's order notifications, to the owner or the order's email.
+    if (!['owner', 'customer'].includes(recipientType) ||
+        !/^[A-Za-z0-9-]{3,32}$/.test(String(order.orderId)) ||
+        !EMAIL_RE.test(String(order.customerInfo.email || '')) ||
+        typeof order.customerInfo.name !== 'string' || order.customerInfo.name.length > 100 ||
+        !Array.isArray(order.items) || order.items.length === 0 || order.items.length > 50) {
+      return res.status(400).json({ error: 'Invalid order data.' });
+    }
+    if (recipientType === 'customer' && recipientEmail &&
+        String(recipientEmail).toLowerCase() !== String(order.customerInfo.email).toLowerCase()) {
+      return res.status(400).json({ error: 'Recipient does not match the order email.' });
+    }
+    for (const item of order.items) {
+      const qty = Number(item?.quantity); const price = Number(item?.price);
+      if (!item || typeof item.title !== 'string' || item.title.length > 200 ||
+          !Number.isFinite(qty) || qty < 1 || qty > 100 ||
+          !Number.isFinite(price) || price < 0 || price > 10000000) {
+        return res.status(400).json({ error: 'Invalid order items.' });
+      }
+      item.quantity = qty; item.price = price;
+    }
+    for (const field of ['subtotal', 'finalTotal']) {
+      const value = Number(order.totals[field]);
+      if (!Number.isFinite(value) || value < 0 || value > 100000000) {
+        return res.status(400).json({ error: 'Invalid order totals.' });
+      }
+      order.totals[field] = value;
+    }
+    order.totals.discountAmount = Math.max(0, Number(order.totals.discountAmount) || 0);
+    order.status = Math.min(5, Math.max(0, Number(order.status) || 0));
 
     const apiKey = process.env.BREVO_API_KEY;
     if (!apiKey) {
@@ -68,13 +109,13 @@ export default async function handler(req, res) {
         ? `🎉 ORDER CONFIRMED — ID: ${order.orderId} (DAITRA Couture)`
         : `🔔 NEW ORDER CAPTURED — ID: ${order.orderId} (${isOnline ? 'Online' : 'COD'})`);
 
-    const origin = req.headers.origin || req.headers.referer || 'http://localhost:5173';
+    const origin = ALLOWED_ORIGINS.has(req.headers.origin) ? req.headers.origin : 'https://daitra-clothing-collection.onrender.com';
     const websiteUrl = origin.endsWith('/') ? origin : (origin + '/');
 
     // Helper to resolve absolute URLs for images in email client
     const getAbsoluteImageUrl = (imgUrl, baseUrl) => {
       if (!imgUrl) return '';
-      if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
+      if (typeof imgUrl === 'string' && imgUrl.startsWith('https://')) {
         return imgUrl;
       }
       const relativePath = imgUrl.startsWith('/') ? imgUrl.substring(1) : imgUrl;
@@ -87,10 +128,10 @@ export default async function handler(req, res) {
       return `
         <tr>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; width: 50px; text-align: center;">
-            <img src="${itemImgUrl}" alt="${item.title}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid #dddddd;" />
+            <img src="${escapeHtml(itemImgUrl)}" alt="${escapeHtml(item.title)}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid #dddddd;" />
           </td>
-          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; font-weight: 500; text-align: left;">${item.title}</td>
-          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${item.selectedSize}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; font-weight: 500; text-align: left;">${escapeHtml(item.title)}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${escapeHtml(item.selectedSize)}</td>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${item.quantity}</td>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: right;">₹${(item.price * item.quantity).toLocaleString('en-IN')}</td>
         </tr>
@@ -99,12 +140,12 @@ export default async function handler(req, res) {
 
     const introHtml = isCompleted
       ? `
-        <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Your order is completed, ${order.customerInfo.name}!</h2>
+        <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Your order is completed, ${escapeHtml(order.customerInfo.name)}!</h2>
         <p style="font-size: 14px; line-height: 1.6; color: #555555;">Thank you for shopping at DAITRA Couture! We are pleased to confirm that your order has been successfully delivered and completed. We hope you absolutely love your handcrafted traditional outfit. Below is the final summary invoice of your purchase.</p>
       `
       : (recipientType === 'customer'
         ? `
-          <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Thank you for shopping at DAITRA, ${order.customerInfo.name}!</h2>
+          <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Thank you for shopping at DAITRA, ${escapeHtml(order.customerInfo.name)}!</h2>
           <p style="font-size: 14px; line-height: 1.6; color: #555555;">We are thrilled to confirm your order. Our boutique artisans in Ahmedabad are already preparing your traditional garments with the utmost care. Below are your order details and delivery invoice.</p>
         `
         : `
@@ -153,20 +194,20 @@ export default async function handler(req, res) {
           <!-- Details -->
           <div style="margin: 0 30px 20px 30px; border: 1px solid #dddddd; background-color: #fafafa; border-radius: 4px; overflow: hidden;">
             <div style="background-color: #eeeeee; padding: 12px 15px; font-size: 12px; font-weight: bold; color: #333333; text-transform: uppercase; letter-spacing: 0.5px;">
-              Order Information — ${order.orderId}
+              Order Information — ${escapeHtml(order.orderId)}
             </div>
             
             <div style="padding: 15px; display: table; width: 100%; box-sizing: border-box; border-bottom: 1px solid #dddddd;">
               <div style="display: table-cell; width: 50%; font-size: 12px; line-height: 1.5; color: #555555; vertical-align: top;">
                 <strong style="color: #111111; display: block; margin-bottom: 4px;">Customer Information</strong>
-                Name: ${order.customerInfo.name}<br>
-                Phone: +91 ${order.customerInfo.phone}<br>
-                Email: ${order.customerInfo.email}
+                Name: ${escapeHtml(order.customerInfo.name)}<br>
+                Phone: +91 ${escapeHtml(order.customerInfo.phone)}<br>
+                Email: ${escapeHtml(order.customerInfo.email)}
               </div>
               <div style="display: table-cell; width: 50%; font-size: 12px; line-height: 1.5; color: #555555; vertical-align: top;">
                 <strong style="color: #111111; display: block; margin-bottom: 4px;">Shipping Address</strong>
-                Address: ${order.customerInfo.address}<br>
-                City: ${order.customerInfo.city} — ${order.customerInfo.pincode}
+                Address: ${escapeHtml(order.customerInfo.address)}<br>
+                City: ${escapeHtml(order.customerInfo.city)} — ${escapeHtml(order.customerInfo.pincode)}
               </div>
             </div>
 
@@ -211,7 +252,7 @@ export default async function handler(req, res) {
               : 'background-color: rgba(212, 175, 55, 0.1); border: 1px solid #AA7C11; color: #8A6D0F;'
           }">
             ${isOnline 
-              ? `<strong>✓ PAYMENT SECURED ONLINE</strong> via ${order.paymentType}` 
+              ? `<strong>✓ PAYMENT SECURED ONLINE</strong> via ${escapeHtml(order.paymentType)}` 
               : `<strong>⚠ CASH ON DELIVERY (COD) REQUESTED</strong> — Collect ₹${order.totals.finalTotal.toLocaleString('en-IN')} in cash.`
             }
           </div>

@@ -42,6 +42,10 @@ export default function GoogleLoginModal({ isOpen, onClose, onLoginSuccess }) {
           callback: (response) => {
             const payload = decodeJwt(response.credential);
             if (payload && payload.email) {
+              // Keep the Google ID token for this tab session only, so admin
+              // API calls can prove identity to the server. Never persisted
+              // to localStorage.
+              try { sessionStorage.setItem('daitra_google_id_token', response.credential); } catch { /* ignore */ }
               onLoginSuccess({
                 name: payload.name || 'Google Customer',
                 email: payload.email.toLowerCase(),

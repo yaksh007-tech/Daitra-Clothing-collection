@@ -636,10 +636,12 @@ export const db = {
         ? `http://localhost:10000/api/upload`
         : `/api/upload`;
 
+      const idToken = sessionStorage.getItem('daitra_google_id_token');
       const response = await fetch(`${backendUrl}?filename=${encodeURIComponent(file.name)}`, {
         method: 'POST',
         headers: {
-          'Content-Type': file.type
+          'Content-Type': file.type,
+          ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
         },
         body: file
       });

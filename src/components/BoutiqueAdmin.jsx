@@ -3,11 +3,25 @@ import { Package, ShieldAlert, CheckCircle2, Truck, ClipboardList, Search, Eye, 
 import { sendCustomerConfirmationEmail } from '../utils/emailService';
 import { db } from '../utils/db';
 
-export default function BoutiqueAdmin() {
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+const ADMIN_EMAIL = 'yakshbarot597@gmail.com';
+
+export default function BoutiqueAdmin({ user, onLoginOpen }) {
   const [loginError, setLoginError] = useState('');
+  // Admin access is gated on a Google sign-in as the store owner. The server
+  // independently verifies the Google ID token on every admin API call;
+  // this check only controls what the UI shows.
+  const hasGoogleToken = (() => {
+    try {
+      const token = sessionStorage.getItem('daitra_google_id_token');
+      if (!token) return false;
+      const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return Number(payload.exp) * 1000 > Date.now();
+    } catch {
+      return false;
+    }
+  })();
+  const isLoggedIn = Boolean(user?.email) &&
+    user.email.toLowerCase() === ADMIN_EMAIL && hasGoogleToken;
   
   // Dashboard states
   const [orders, setOrders] = useState([]);
@@ -68,11 +82,6 @@ export default function BoutiqueAdmin() {
   ];
 
   useEffect(() => {
-    // Check if session is already active
-    const activeSession = sessionStorage.getItem('daitra_admin_logged');
-    if (activeSession === 'true') {
-      setIsLoggedIn(true);
-    }
     loadOrders();
     loadCatalogData();
     loadAdminReviews();
@@ -132,20 +141,10 @@ export default function BoutiqueAdmin() {
     }
   };
 
-  const handleLogin = (e) => {
-    e.preventDefault();
-    if (username.trim() === 'admin' && password === 'daitra123') {
-      setIsLoggedIn(true);
-      sessionStorage.setItem('daitra_admin_logged', 'true');
-      setLoginError('');
-    } else {
-      setLoginError('Invalid username or password. (Hint: admin / daitra123)');
-    }
-  };
-
   const handleLogout = () => {
-    setIsLoggedIn(false);
-    sessionStorage.removeItem('daitra_admin_logged');
+    try { sessionStorage.removeItem('daitra_google_id_token'); } catch { /* ignore */ }
+    window.location.hash = '#/';
+    window.location.reload();
   };
 
   const handleUpdateStatus = async (orderId, nextStatusIndex) => {
@@ -557,42 +556,28 @@ export default function BoutiqueAdmin() {
             <p>Access store management & order dispatch controls</p>
           </div>
           
-          <form onSubmit={handleLogin} className="login-form">
+          <div className="login-form">
             {loginError && (
               <div className="login-error-banner">
                 <ShieldAlert size={16} />
                 <span>{loginError}</span>
               </div>
             )}
-            
-            <div className="form-group">
-              <label htmlFor="admin-username">Username</label>
-              <input
-                id="admin-username"
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter username"
-                required
-              />
-            </div>
-            
-            <div className="form-group">
-              <label htmlFor="admin-password">Password</label>
-              <input
-                id="admin-password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter password"
-                required
-              />
-            </div>
-            
-            <button type="submit" className="btn btn-gold login-btn">
-              LOG IN SECURELY
+            <p style={{ fontSize: '0.9rem', lineHeight: 1.5 }}>
+              {user?.email
+                ? (user.email.toLowerCase() === ADMIN_EMAIL
+                  ? 'Your Google session has expired. Sign in again to continue.'
+                  : `Signed in as ${user.email}. Admin access requires the store owner Google account.`)
+                : 'Sign in with the store owner Google account to access the admin portal.'}
+            </p>
+            <button
+              type="button"
+              className="btn btn-gold login-btn"
+              onClick={() => { setLoginError(''); if (onLoginOpen) onLoginOpen(); }}
+            >
+              SIGN IN WITH GOOGLE
             </button>
-          </form>
+          </div>
         </div>
       </section>
     );

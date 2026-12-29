@@ -181,6 +181,7 @@ export default function App() {
   const handleLogout = () => {
     setUser(null);
     localStorage.removeItem('daitra_user');
+    try { sessionStorage.removeItem('daitra_google_id_token'); } catch { /* ignore */ }
     window.location.hash = '#/';
   };
 
@@ -563,7 +564,7 @@ export default function App() {
 
       {activePage === 'admin' && (
         <main className="page-admin fade-in">
-          <BoutiqueAdmin />
+          <BoutiqueAdmin user={user} onLoginOpen={() => setGoogleLoginOpen(true)} />
         </main>
       )}
 

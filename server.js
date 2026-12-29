@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -8,16 +9,129 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 10000;
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 
-// Enable CORS
-app.use(cors());
-app.use(express.json());
+// --- Security configuration -------------------------------------------------
+const OWNER_EMAIL = 'yakshbarot597@gmail.com';
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS || OWNER_EMAIL)
+    .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean)
+);
+// Public OAuth client IDs (identifiers, not secrets). The frontend default is
+// kept so token audience checks work even before GOOGLE_CLIENT_ID is set.
+const GOOGLE_CLIENT_IDS = new Set([
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.VITE_GOOGLE_CLIENT_ID,
+  '543056256986-j1o530gh5sjjlrvc91699gvf3k4eplau.apps.googleusercontent.com'
+].filter(Boolean));
+const PRODUCTION_ORIGIN = 'https://daitra-clothing-collection.onrender.com';
+const ALLOWED_ORIGINS = new Set([
+  PRODUCTION_ORIGIN,
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:10000',
+  'http://127.0.0.1:10000',
+  ...(process.env.ALLOWED_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean)
+]);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  next();
+});
+
+// CORS: same-origin and known dev origins only (was fully open).
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || ALLOWED_ORIGINS.has(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+app.use(express.json({
+  limit: '100kb',
+  verify: (req, res, buf) => { req.rawBody = buf; }
+}));
+app.use(express.urlencoded({ extended: false, limit: '100kb' }));
+
+// Small in-memory rate limiter (per IP, per bucket). Render free tier is a
+// single instance, so this is effective enough for abuse dampening.
+const rateBuckets = new Map();
+function rateLimit(bucket, max, windowMs) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = `${bucket}:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+    const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+    if (hits.length >= max) {
+      return res.status(429).json({ success: false, error: 'Too many requests. Please try again later.' });
+    }
+    hits.push(now);
+    rateBuckets.set(key, hits);
+    if (rateBuckets.size > 5000) rateBuckets.clear();
+    return next();
+  };
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function isValidEmail(value) {
+  return typeof value === 'string' && value.length <= 254 && EMAIL_RE.test(value.trim());
+}
+function safeOrigin(req) {
+  const origin = req.headers.origin;
+  return origin && ALLOWED_ORIGINS.has(origin) ? origin : PRODUCTION_ORIGIN;
+}
+
+// Verify a Google ID token with Google's tokeninfo endpoint (checks the
+// signature and expiry server-side), then enforce audience/issuer/email.
+async function verifyGoogleUser(req) {
+  const header = req.headers.authorization || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  let info;
+  try {
+    const resp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(match[1].trim())}`
+    );
+    if (!resp.ok) return null;
+    info = await resp.json();
+  } catch {
+    return null;
+  }
+  const email = typeof info.email === 'string' ? info.email.toLowerCase() : '';
+  const emailVerified = info.email_verified === true || info.email_verified === 'true';
+  const issuerOk = info.iss === 'accounts.google.com' || info.iss === 'https://accounts.google.com';
+  const notExpired = Number(info.exp) * 1000 > Date.now();
+  if (!email || !emailVerified || !issuerOk || !notExpired || !GOOGLE_CLIENT_IDS.has(info.aud)) {
+    return null;
+  }
+  return { email };
+}
+
+async function requireAdmin(req, res, next) {
+  const user = await verifyGoogleUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Sign in with Google to continue.' });
+  }
+  if (!ADMIN_EMAILS.has(user.email)) {
+    return res.status(403).json({ success: false, error: 'This Google account is not an admin.' });
+  }
+  req.adminUser = user;
+  return next();
+}
 
 // Serve static assets from the Vite build directory
 app.use(express.static(path.join(__dirname, 'dist')));
 
 // POST endpoint for sending email notifications
-app.post('/api/send-email', async (req, res) => {
+app.post('/api/send-email', rateLimit('send-email', 30, 60 * 60 * 1000), async (req, res) => {
   try {
     const body = req.body;
     let order, recipientType, recipientEmail;
@@ -36,13 +150,66 @@ app.post('/api/send-email', async (req, res) => {
       return res.status(400).json({ error: 'Invalid or incomplete order data.' });
     }
 
+    // Payload validation: this endpoint stays usable by guest checkout, so it
+    // must not become an arbitrary email relay. Only the app's own order
+    // notifications, to the owner or to the order's own customer email.
+    if (!['owner', 'customer'].includes(recipientType)) {
+      return res.status(400).json({ error: 'Invalid recipient type.' });
+    }
+    if (!/^[A-Za-z0-9-]{3,32}$/.test(String(order.orderId))) {
+      return res.status(400).json({ error: 'Invalid order ID.' });
+    }
+    const ci = order.customerInfo;
+    if (!isValidEmail(ci.email) || typeof ci.name !== 'string' || !ci.name.trim() || ci.name.length > 100) {
+      return res.status(400).json({ error: 'Invalid customer details.' });
+    }
+    for (const field of ['phone', 'address', 'city', 'pincode']) {
+      if (ci[field] !== undefined && (typeof ci[field] !== 'string' || ci[field].length > 300)) {
+        return res.status(400).json({ error: 'Invalid customer details.' });
+      }
+    }
+    if (recipientType === 'customer' && recipientEmail &&
+        String(recipientEmail).toLowerCase() !== String(ci.email).toLowerCase()) {
+      return res.status(400).json({ error: 'Recipient does not match the order email.' });
+    }
+    if (!Array.isArray(order.items) || order.items.length === 0 || order.items.length > 50) {
+      return res.status(400).json({ error: 'Invalid order items.' });
+    }
+    for (const item of order.items) {
+      const qty = Number(item?.quantity);
+      const price = Number(item?.price);
+      if (!item || typeof item.title !== 'string' || item.title.length > 200 ||
+          !Number.isFinite(qty) || qty < 1 || qty > 100 ||
+          !Number.isFinite(price) || price < 0 || price > 10000000) {
+        return res.status(400).json({ error: 'Invalid order items.' });
+      }
+      item.quantity = qty;
+      item.price = price;
+    }
+    for (const field of ['subtotal', 'finalTotal']) {
+      const value = Number(order.totals[field]);
+      if (!Number.isFinite(value) || value < 0 || value > 100000000) {
+        return res.status(400).json({ error: 'Invalid order totals.' });
+      }
+      order.totals[field] = value;
+    }
+    order.totals.discountAmount = Math.max(0, Number(order.totals.discountAmount) || 0);
+    if (order.status !== undefined &&
+        (!Number.isInteger(Number(order.status)) || Number(order.status) < 0 || Number(order.status) > 5)) {
+      return res.status(400).json({ error: 'Invalid order status.' });
+    }
+    order.status = Number(order.status) || 0;
+    if (order.paymentType !== undefined &&
+        (typeof order.paymentType !== 'string' || order.paymentType.length > 120)) {
+      return res.status(400).json({ error: 'Invalid payment type.' });
+    }
+
     const apiKey = process.env.BREVO_API_KEY;
     if (!apiKey) {
       return res.status(500).json({ error: 'Brevo API key configuration is missing on the server.' });
     }
 
     const isOnline = order.paymentType !== 'Cash on Delivery (COD)';
-    const OWNER_EMAIL = 'yakshbarot597@gmail.com';
 
     const targetEmail = recipientType === 'customer' 
       ? (recipientEmail || order.customerInfo.email)
@@ -66,12 +233,13 @@ app.post('/api/send-email', async (req, res) => {
           : `🔔 NEW ORDER CAPTURED — ID: ${order.orderId} (${isOnline ? 'Online' : 'COD'})`));
 
     // Dynamic website origin for absolute image and page routing URLs
-    const origin = req.headers.origin || req.headers.referer || `http://localhost:${PORT}`;
+    const origin = safeOrigin(req);
     const websiteUrl = origin.endsWith('/') ? origin : (origin + '/');
 
     const getAbsoluteImageUrl = (imgUrl, baseUrl) => {
       if (!imgUrl) return '';
-      if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
+      if (typeof imgUrl !== 'string') return '';
+      if (imgUrl.startsWith('https://')) {
         return imgUrl;
       }
       const relativePath = imgUrl.startsWith('/') ? imgUrl.substring(1) : imgUrl;
@@ -83,10 +251,10 @@ app.post('/api/send-email', async (req, res) => {
       return `
         <tr>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; width: 50px; text-align: center;">
-            <img src="${itemImgUrl}" alt="${item.title}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid #dddddd;" />
+            <img src="${escapeHtml(itemImgUrl)}" alt="${escapeHtml(item.title)}" style="width: 45px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid #dddddd;" />
           </td>
-          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; font-weight: 500; text-align: left;">${item.title}</td>
-          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${item.selectedSize}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; font-weight: 500; text-align: left;">${escapeHtml(item.title)}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${escapeHtml(item.selectedSize)}</td>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: center;">${item.quantity}</td>
           <td style="padding: 10px; border-bottom: 1px solid #eeeeee; text-align: right;">₹${(item.price * item.quantity).toLocaleString('en-IN')}</td>
         </tr>
@@ -97,20 +265,20 @@ app.post('/api/send-email', async (req, res) => {
       ? (recipientType === 'customer'
         ? `
           <h2 style="font-size: 18px; margin-top: 0; color: #dc3545;">Your order has been cancelled</h2>
-          <p style="font-size: 14px; line-height: 1.6; color: #555555;">This email confirms that your order <strong>${order.orderId}</strong> has been cancelled at your request. If any payment was made online, it will be automatically refunded to your original payment method within 5-7 business days.</p>
+          <p style="font-size: 14px; line-height: 1.6; color: #555555;">This email confirms that your order <strong>${escapeHtml(order.orderId)}</strong> has been cancelled at your request. If any payment was made online, it will be automatically refunded to your original payment method within 5-7 business days.</p>
         `
         : `
           <h2 style="font-size: 18px; margin-top: 0; color: #dc3545;">Order Cancelled by Customer</h2>
-          <p style="font-size: 14px; line-height: 1.6; color: #555555;">Customer <strong>${order.customerInfo.name}</strong> has cancelled order <strong>${order.orderId}</strong> from the tracking dashboard. Please do not process or ship this order.</p>
+          <p style="font-size: 14px; line-height: 1.6; color: #555555;">Customer <strong>${escapeHtml(order.customerInfo.name)}</strong> has cancelled order <strong>${escapeHtml(order.orderId)}</strong> from the tracking dashboard. Please do not process or ship this order.</p>
         `)
       : (isCompleted
         ? `
-          <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Your order is completed, ${order.customerInfo.name}!</h2>
+          <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Your order is completed, ${escapeHtml(order.customerInfo.name)}!</h2>
           <p style="font-size: 14px; line-height: 1.6; color: #555555;">Thank you for shopping at DAITRA Couture! We are pleased to confirm that your order has been successfully delivered and completed. We hope you absolutely love your handcrafted traditional outfit. Below is the final summary invoice of your purchase.</p>
         `
         : (recipientType === 'customer'
           ? `
-            <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Thank you for shopping at DAITRA, ${order.customerInfo.name}!</h2>
+            <h2 style="font-size: 18px; margin-top: 0; color: #111111;">Thank you for shopping at DAITRA, ${escapeHtml(order.customerInfo.name)}!</h2>
             <p style="font-size: 14px; line-height: 1.6; color: #555555;">We are thrilled to confirm your order. Our boutique artisans in Ahmedabad are already preparing your traditional garments with the utmost care. Below are your order details and delivery invoice.</p>
           `
           : `
@@ -158,20 +326,20 @@ app.post('/api/send-email', async (req, res) => {
           <!-- Details -->
           <div style="margin: 0 30px 20px 30px; border: 1px solid #dddddd; background-color: #fafafa; border-radius: 4px; overflow: hidden;">
             <div style="background-color: #eeeeee; padding: 12px 15px; font-size: 12px; font-weight: bold; color: #333333; text-transform: uppercase; letter-spacing: 0.5px;">
-              Order Information — ${order.orderId}
+              Order Information — ${escapeHtml(order.orderId)}
             </div>
             
             <div style="padding: 15px; display: table; width: 100%; box-sizing: border-box; border-bottom: 1px solid #dddddd;">
               <div style="display: table-cell; width: 50%; font-size: 12px; line-height: 1.5; color: #555555; vertical-align: top;">
                 <strong style="color: #111111; display: block; margin-bottom: 4px;">Customer Information</strong>
-                Name: ${order.customerInfo.name}<br>
-                Phone: +91 ${order.customerInfo.phone}<br>
-                Email: ${order.customerInfo.email}
+                Name: ${escapeHtml(order.customerInfo.name)}<br>
+                Phone: +91 ${escapeHtml(order.customerInfo.phone)}<br>
+                Email: ${escapeHtml(order.customerInfo.email)}
               </div>
               <div style="display: table-cell; width: 50%; font-size: 12px; line-height: 1.5; color: #555555; vertical-align: top;">
                 <strong style="color: #111111; display: block; margin-bottom: 4px;">Shipping Address</strong>
-                Address: ${order.customerInfo.address}<br>
-                City: ${order.customerInfo.city} — ${order.customerInfo.pincode}
+                Address: ${escapeHtml(order.customerInfo.address)}<br>
+                City: ${escapeHtml(order.customerInfo.city)} — ${escapeHtml(order.customerInfo.pincode)}
               </div>
             </div>
 
@@ -223,7 +391,7 @@ app.post('/api/send-email', async (req, res) => {
                   : 'background-color: rgba(212, 175, 55, 0.1); border: 1px solid #AA7C11; color: #8A6D0F;'
               }">
                 ${isOnline 
-                  ? `<strong>✓ PAYMENT SECURED ONLINE</strong> via ${order.paymentType}` 
+                  ? `<strong>✓ PAYMENT SECURED ONLINE</strong> via ${escapeHtml(order.paymentType)}` 
                   : `<strong>⚠ CASH ON DELIVERY (COD) REQUESTED</strong> — Collect ₹${order.totals.finalTotal.toLocaleString('en-IN')} in cash.`
                 }
               </div>
@@ -273,11 +441,26 @@ app.post('/api/send-email', async (req, res) => {
 
 
 // POST endpoint to process Razorpay refunds
-app.post('/api/refund', async (req, res) => {
+app.post('/api/refund', rateLimit('refund', 10, 60 * 60 * 1000), async (req, res) => {
   try {
-    const { paymentId, amount, orderId } = req.body;
-    if (!paymentId) {
-      return res.status(400).json({ success: false, error: 'Payment ID is required.' });
+    const { paymentId, amount, orderId } = req.body || {};
+    // A valid Google sign-in is required before anything else. Authorization
+    // (admin, or the verified payer of this exact payment) is checked below
+    // once Razorpay's own payment record is loaded. This endpoint is used by
+    // customer order cancellation, so payer-verified refunds stay possible
+    // while strangers holding only a payment ID are locked out.
+    const user = await verifyGoogleUser(req);
+    if (!user) {
+      return res.status(401).json({ success: false, error: 'Sign in with Google to request a refund.' });
+    }
+    if (!paymentId || !/^pay_[A-Za-z0-9]{6,64}$/.test(String(paymentId))) {
+      return res.status(400).json({ success: false, error: 'A valid payment ID is required.' });
+    }
+    if (orderId !== undefined && !/^[A-Za-z0-9-]{3,32}$/.test(String(orderId))) {
+      return res.status(400).json({ success: false, error: 'Invalid order ID.' });
+    }
+    if (amount !== undefined && (!Number.isFinite(Number(amount)) || Number(amount) <= 0)) {
+      return res.status(400).json({ success: false, error: 'Invalid refund amount.' });
     }
 
     const keyId = process.env.RAZORPAY_KEY_ID;
@@ -287,7 +470,6 @@ app.post('/api/refund', async (req, res) => {
     }
     const authString = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
 
-    console.log(`Checking Razorpay payment status for ID: ${paymentId}...`);
 
     // 1. Fetch payment details from Razorpay to check its status
     const statusRes = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
@@ -307,7 +489,33 @@ app.post('/api/refund', async (req, res) => {
     }
 
     const paymentInfo = await statusRes.json();
-    console.log(`Razorpay Payment Status: ${paymentInfo.status}, Amount: ${paymentInfo.amount} paise`);
+
+    // Authorize against Razorpay's record, not client claims: admins may
+    // refund any payment; customers may refund only their own payment for
+    // the matching order (payment notes carry the order ID from checkout).
+    const isAdmin = ADMIN_EMAILS.has(user.email);
+    const payerEmail = typeof paymentInfo.email === 'string' ? paymentInfo.email.toLowerCase() : '';
+    const paymentOrderId = paymentInfo.notes?.order_id || '';
+    const isVerifiedPayer = payerEmail && payerEmail === user.email &&
+      orderId && paymentOrderId && String(paymentOrderId) === String(orderId);
+    if (!isAdmin && !isVerifiedPayer) {
+      return res.status(403).json({ success: false, error: 'You are not authorized to refund this payment.' });
+    }
+    // Never trust a client-supplied amount: refund only what remains of the
+    // captured amount according to Razorpay.
+    const capturedPaise = Number(paymentInfo.amount) || 0;
+    const alreadyRefundedPaise = Number(paymentInfo.amount_refunded) || 0;
+    const remainingPaise = capturedPaise - alreadyRefundedPaise;
+    if (amount !== undefined && Math.round(Number(amount) * 100) > capturedPaise) {
+      return res.status(400).json({ success: false, error: 'Refund amount exceeds the captured payment.' });
+    }
+    if (remainingPaise <= 0) {
+      return res.status(200).json({
+        success: true,
+        message: 'Payment has already been refunded.',
+        refund: { id: 'already_refunded' }
+      });
+    }
 
     // 2. If the payment is only 'authorized', capture it first
     if (paymentInfo.status === 'authorized') {
@@ -349,10 +557,7 @@ app.post('/api/refund', async (req, res) => {
     }
 
     // 3. Initiate the refund
-    const refundBody = {};
-    if (amount) {
-      refundBody.amount = Math.round(amount * 100); // Razorpay expects amount in paise (1 INR = 100 paise)
-    }
+    const refundBody = { amount: remainingPaise };
     if (orderId) {
       refundBody.notes = { order_id: orderId };
       refundBody.receipt = `refund_${orderId}`;
@@ -367,7 +572,6 @@ app.post('/api/refund', async (req, res) => {
       headers['X-Refund-Idempotency'] = `refund_${orderId}`;
     }
 
-    console.log(`Initiating refund request to Razorpay for Payment ID: ${paymentId}, Order ID: ${orderId}...`);
 
     const response = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}/refund`, {
       method: 'POST',
@@ -393,79 +597,77 @@ app.post('/api/refund', async (req, res) => {
   }
 });
 
-// POST endpoint for secure online file uploads
-app.post('/api/upload', express.raw({ limit: '50mb', type: '*/*' }), async (req, res) => {
-  try {
-    const filename = req.query.filename || 'upload.jpg';
-    const contentType = req.headers['content-type'] || 'image/jpeg';
-    
-    if (!req.body || req.body.length === 0) {
-      return res.status(400).json({ error: 'No file data received.' });
-    }
+// POST endpoint for admin media uploads (product images / videos).
+// Admin-only (Google-verified), type-checked by magic bytes, size-capped,
+// and stored only in the configured Supabase bucket — no public fallback.
+const UPLOAD_TYPES = [
+  { ext: 'jpg', mime: 'image/jpeg', kind: 'image', test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { ext: 'png', mime: 'image/png', kind: 'image', test: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { ext: 'webp', mime: 'image/webp', kind: 'image', test: (b) => b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP' },
+  { ext: 'gif', mime: 'image/gif', kind: 'image', test: (b) => ['GIF87a', 'GIF89a'].includes(b.subarray(0, 6).toString()) },
+  { ext: 'mp4', mime: 'video/mp4', kind: 'video', test: (b) => b.subarray(4, 8).toString() === 'ftyp' },
+  { ext: 'webm', mime: 'video/webm', kind: 'video', test: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 }
+];
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
 
-    // Try uploading to Supabase if credentials exist on the server
-    const SUPABASE_URL = process.env.VITE_SUPABASE_URL || '';
-    const SUPABASE_ANON_KEY = process.env.VITE_SUPABASE_ANON_KEY || '';
-    if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-      try {
-        const bucketName = 'daitra_media';
-        const fileName = `${Date.now()}_${filename.replace(/\s+/g, '_')}`;
+app.post(
+  '/api/upload',
+  rateLimit('upload', 60, 60 * 60 * 1000),
+  requireAdmin,
+  express.raw({ limit: '25mb', type: '*/*' }),
+  async (req, res) => {
+    try {
+      if (!req.body || req.body.length === 0) {
+        return res.status(400).json({ error: 'No file data received.' });
+      }
+      const detected = UPLOAD_TYPES.find((t) => req.body.length >= 12 && t.test(req.body));
+      if (!detected) {
+        return res.status(415).json({ error: 'Only JPG, PNG, WebP, GIF, MP4 or WebM files are allowed.' });
+      }
+      const sizeLimit = detected.kind === 'image' ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
+      if (req.body.length > sizeLimit) {
+        return res.status(413).json({
+          error: `${detected.kind === 'image' ? 'Images' : 'Videos'} must be ${sizeLimit / (1024 * 1024)}MB or smaller.`
+        });
+      }
 
-        // Create bucket if it doesn't exist
-        const headers = {
+      const SUPABASE_URL = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '';
+      const SUPABASE_ANON_KEY = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
+      if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+        return res.status(503).json({ error: 'Upload storage is not configured on the server.' });
+      }
+
+      const rawName = String(req.query.filename || 'upload')
+        .replace(/\.[^.]*$/, '')
+        .replace(/[^A-Za-z0-9_-]+/g, '_')
+        .slice(0, 60) || 'upload';
+      const bucketName = 'daitra_media';
+      const fileName = `${Date.now()}_${rawName}.${detected.ext}`;
+
+      const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/${bucketName}/${fileName}`, {
+        method: 'POST',
+        headers: {
           'apikey': SUPABASE_ANON_KEY,
           'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation'
-        };
-        await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            id: bucketName,
-            name: bucketName,
-            public: true,
-            file_size_limit: 52428800,
-            allowed_mime_types: ['image/*', 'video/*']
-          })
-        });
+          'Content-Type': detected.mime,
+          'x-upsert': 'false'
+        },
+        body: req.body
+      });
 
-        // Upload file
-        const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/${bucketName}/${fileName}`, {
-          method: 'POST',
-          headers: {
-            'apikey': SUPABASE_ANON_KEY,
-            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-            'Content-Type': contentType
-          },
-          body: req.body
-        });
-
-        if (uploadRes.ok) {
-          const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${bucketName}/${fileName}`;
-          return res.json({ url: publicUrl });
-        }
-      } catch (err) {
-        console.error("Express Supabase Storage upload failed, falling back:", err);
+      if (!uploadRes.ok) {
+        console.error('Supabase Storage upload failed with status:', uploadRes.status);
+        return res.status(502).json({ error: 'Failed to upload file to online storage.' });
       }
+      const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/${bucketName}/${fileName}`;
+      return res.json({ url: publicUrl });
+    } catch (err) {
+      console.error('Server upload API error:', err.message);
+      return res.status(500).json({ error: 'Upload failed.' });
     }
-
-    // Fallback: Upload to tmpfiles.org
-    const formData = new FormData();
-    const blob = new Blob([req.body], { type: contentType });
-    formData.append('file', blob, filename);
-
-    const tmpfilesRes = await fetch('https://tmpfiles.org/api/v1/upload', {
-      method: 'POST',
-      body: formData
-    });
-
-    return res.status(500).json({ error: 'Failed to upload file to online storage.' });
-  } catch (err) {
-    console.error("Server upload API error:", err);
-    res.status(500).json({ error: err.message });
   }
-});
+);
 
 // ==========================================
 // WHATSAPP CHATBOT API ENDPOINTS
@@ -588,9 +790,9 @@ async function sendMetaWhatsAppMessage(toPhone, textBody) {
 }
 
 // 1. Interactive Chatbot Simulator API for Website Widget
-app.post('/api/whatsapp/chat', (req, res) => {
+app.post('/api/whatsapp/chat', rateLimit('chat', 60, 10 * 60 * 1000), (req, res) => {
   try {
-    const { message } = req.body;
+    const message = typeof req.body?.message === 'string' ? req.body.message.slice(0, 500) : '';
     const botReply = processBotReply(message);
     res.json({ success: true, reply: botReply, timestamp: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) });
   } catch (err) {
@@ -598,31 +800,41 @@ app.post('/api/whatsapp/chat', (req, res) => {
   }
 });
 
-// 2. Meta WhatsApp Cloud API / Twilio Webhook Verification (GET)
+// 2. Meta WhatsApp Cloud API Webhook Verification (GET)
+// Requires the exact WHATSAPP_VERIFY_TOKEN configured in the Meta dashboard.
 app.get('/api/whatsapp/webhook', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || '';
 
-  if (mode === 'subscribe' && challenge) {
-    console.log(`✅ Meta WhatsApp Webhook Verified Successfully!`);
+  const tokenMatches = verifyToken && typeof token === 'string' &&
+    token.length === verifyToken.length &&
+    crypto.timingSafeEqual(Buffer.from(token), Buffer.from(verifyToken));
+
+  if (mode === 'subscribe' && challenge && tokenMatches) {
     return res.status(200).send(challenge);
   }
-
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
-  if (mode && token === verifyToken) {
-    console.log('✅ Meta WhatsApp Webhook Verified Successfully!');
-    return res.status(200).send(challenge);
-  }
-
-  console.warn('⚠️ Meta WhatsApp Webhook Verification Failed.');
-  res.sendStatus(403);
+  console.warn('Meta WhatsApp Webhook Verification Failed.');
+  return res.sendStatus(403);
 });
 
 // 3. Meta / Twilio WhatsApp Webhook Event Handler (POST)
-app.post('/api/whatsapp/webhook', async (req, res) => {
+app.post('/api/whatsapp/webhook', rateLimit('webhook', 300, 10 * 60 * 1000), async (req, res) => {
   try {
-    const body = req.body;
+    // If WHATSAPP_APP_SECRET is configured, require Meta's HMAC signature.
+    const appSecret = process.env.WHATSAPP_APP_SECRET;
+    if (appSecret) {
+      const signature = req.headers['x-hub-signature-256'] || '';
+      const expected = 'sha256=' + crypto
+        .createHmac('sha256', appSecret)
+        .update(req.rawBody || Buffer.from(JSON.stringify(req.body || {})))
+        .digest('hex');
+      const valid = signature.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+      if (!valid) return res.sendStatus(403);
+    }
+    const body = req.body || {};
     let userMsg = '';
     let fromPhone = '';
 
@@ -634,7 +846,6 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
 
       if (userMsg && fromPhone) {
         const replyText = processBotReply(userMsg);
-        console.log(`[Meta WhatsApp Bot] Message from ${fromPhone}: "${userMsg}" -> Sending reply...`);
         
         // Dispatch reply back via Meta Cloud API
         await sendMetaWhatsAppMessage(fromPhone, replyText);
@@ -656,9 +867,27 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
   }
 });
 
+// Unknown API routes are JSON 404s, not the SPA shell.
+app.use('/api', (req, res) => {
+  res.status(404).json({ success: false, error: 'Not found.' });
+});
+
 // Fallback all other GET traffic to Vite's static index.html
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+});
+
+// JSON errors for malformed/oversized bodies instead of HTML stack pages.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, error: 'Request body too large.' });
+  }
+  if (err instanceof SyntaxError) {
+    return res.status(400).json({ success: false, error: 'Invalid request body.' });
+  }
+  console.error('Unhandled server error:', err?.message);
+  return res.status(500).json({ success: false, error: 'Server error.' });
 });
 
 app.listen(PORT, () => {

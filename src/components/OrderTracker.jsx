@@ -225,10 +225,12 @@ export default function OrderTracker({ user }) {
     if (paymentId) {
       setRefundProcessing(true);
       try {
+        const idToken = sessionStorage.getItem('daitra_google_id_token');
         const response = await fetch('/api/refund', {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
           },
           body: JSON.stringify({
             paymentId,
