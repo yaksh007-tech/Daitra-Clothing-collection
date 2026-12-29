@@ -43,7 +43,7 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'Invalid or incomplete order data.' });
     }
 
-    const apiKey = process.env.BREVO_API_KEY || process.env.VITE_BREVO_API_KEY;
+    const apiKey = process.env.BREVO_API_KEY;
     if (!apiKey) {
       return res.status(500).json({ error: 'Brevo API key configuration is missing on the server.' });
     }

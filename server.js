@@ -36,7 +36,7 @@ app.post('/api/send-email', async (req, res) => {
       return res.status(400).json({ error: 'Invalid or incomplete order data.' });
     }
 
-    const apiKey = process.env.BREVO_API_KEY || process.env.VITE_BREVO_API_KEY;
+    const apiKey = process.env.BREVO_API_KEY;
     if (!apiKey) {
       return res.status(500).json({ error: 'Brevo API key configuration is missing on the server.' });
     }
@@ -280,8 +280,11 @@ app.post('/api/refund', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Payment ID is required.' });
     }
 
-    const keyId = 'rzp_test_T01br2Bnh2Rgp1';
-    const keySecret = '35HVf4YzPFr5bmIXIRnDAMoc';
+    const keyId = process.env.RAZORPAY_KEY_ID;
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!keyId || !keySecret) {
+      return res.status(500).json({ success: false, error: 'Razorpay is not configured on the server.' });
+    }
     const authString = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
 
     console.log(`Checking Razorpay payment status for ID: ${paymentId}...`);
@@ -546,13 +549,17 @@ const processBotReply = (userMessage) => {
 };
 
 // Meta WhatsApp Cloud API Configurations
-const META_WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || 'EAAPrdlJBZBZAEBSj88TaZAqqrvQDTr7vDWYnZA3Omec7v7P8uIa1PIs7YPDcE4n6sC7CPjqyOBvoi9fmSTzkyoCwMlGmPicf8wMKjzFn0mcusQyKXPd8PP0jGMxUle61ZBD0UttGcfwGoQ5S0qsaOFZBbCn5Vd5RAv90mGs3sJkT9jaPWsPZCvR8ydJYHyFDlpzs8DAZAxzEc1p95C1B6U0ZCSAQUfgO8gKhIkXGyxlZCHZBYjTJ6DN6fNIrZAo8aA6BnugZCVRIg0Duk64GXOPiU2GLrzu9u6WMZD';
-const META_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '1357988067390761';
-const META_BUSINESS_ACCOUNT_ID = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '953979850442776';
+const META_WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
+const META_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
+const META_BUSINESS_ACCOUNT_ID = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
 
 // Helper function to send messages via Meta WhatsApp Cloud API
 async function sendMetaWhatsAppMessage(toPhone, textBody) {
   try {
+    if (!META_WHATSAPP_TOKEN || !META_PHONE_NUMBER_ID) {
+      console.error('[Meta WhatsApp Send Error]: WhatsApp is not configured on the server.');
+      return undefined;
+    }
     const url = `https://graph.facebook.com/v19.0/${META_PHONE_NUMBER_ID}/messages`;
     const response = await fetch(url, {
       method: 'POST',
@@ -598,11 +605,11 @@ app.get('/api/whatsapp/webhook', (req, res) => {
   const challenge = req.query['hub.challenge'];
 
   if (mode === 'subscribe' && challenge) {
-    console.log(`✅ Meta WhatsApp Webhook Verified Successfully! Token: "${token}"`);
+    console.log(`✅ Meta WhatsApp Webhook Verified Successfully!`);
     return res.status(200).send(challenge);
   }
 
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'daitra_whatsapp_secret';
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
   if (mode && token === verifyToken) {
     console.log('✅ Meta WhatsApp Webhook Verified Successfully!');
     return res.status(200).send(challenge);
