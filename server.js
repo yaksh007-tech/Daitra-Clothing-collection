@@ -35,10 +35,63 @@ const ALLOWED_ORIGINS = new Set([
   ...(process.env.ALLOWED_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean)
 ]);
 
+// Security headers on every response (static bundle + API alike; this runs
+// before CORS, static serving, and all routes). CSP origins are exactly the
+// providers the storefront uses: Google Identity Services sign-in
+// (accounts.google.com), Razorpay Checkout (*.razorpay.com: checkout script,
+// payment iframe, API/analytics connections), Supabase REST/Realtime
+// (*.supabase.co), and Google Fonts. Product/review images and videos can be
+// admin-supplied URLs on arbitrary HTTPS hosts (plus data:/blob: previews),
+// so img-src/media-src allow https: rather than a fixed host list.
+// style-src keeps 'unsafe-inline' because React inline styles and the
+// Google/Razorpay widgets inject style elements/attributes; scripts have no
+// inline allowance (the Vite bundle and both provider scripts are external).
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' https://accounts.google.com https://*.razorpay.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com https://*.razorpay.com",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://accounts.google.com https://*.razorpay.com",
+  "frame-src https://accounts.google.com https://*.razorpay.com",
+  "media-src 'self' data: blob: https:",
+  "worker-src 'self' blob:",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self' https://*.razorpay.com",
+  "frame-ancestors 'self'",
+  'upgrade-insecure-requests'
+].join('; ');
+
 app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  // Payment stays enabled for Razorpay and identity credentials for Google
+  // sign-in; device sensors/camera/mic/geolocation are not used by the store.
+  res.setHeader('Permissions-Policy', [
+    'accelerometer=()',
+    'autoplay=(self)',
+    'camera=()',
+    'display-capture=()',
+    'encrypted-media=(self)',
+    'fullscreen=(self)',
+    'geolocation=()',
+    'gyroscope=()',
+    'identity-credentials-get=(self "https://accounts.google.com")',
+    'magnetometer=()',
+    'microphone=()',
+    'midi=()',
+    'payment=(self "https://checkout.razorpay.com" "https://api.razorpay.com")',
+    'picture-in-picture=(self)',
+    'publickey-credentials-get=(self "https://accounts.google.com")',
+    'screen-wake-lock=()',
+    'usb=()',
+    'xr-spatial-tracking=()'
+  ].join(', '));
   next();
 });
 
