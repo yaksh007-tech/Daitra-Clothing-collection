@@ -82,7 +82,8 @@ export default function Footer({ onCategorySelect, onPageChange, categories = []
             <li><a href="#/" onClick={(e) => { e.preventDefault(); setActivePolicy('cancellation'); }}>Cancellation Policy</a></li>
             <li><a href="#/">Returns & Exchange Policy</a></li>
             <li><a href="#/" onClick={(e) => { e.preventDefault(); onPageChange('admin'); }}>Boutique Admin Portal</a></li>
-            <li><a href="#/" onClick={(e) => { e.preventDefault(); setActivePolicy('privacy'); }}>Privacy Policy</a></li>
+            <li><a href="/privacy.html">Privacy Policy</a></li>
+            <li><a href="/terms.html">Terms &amp; Refunds</a></li>
           </ul>
         </div>
 
